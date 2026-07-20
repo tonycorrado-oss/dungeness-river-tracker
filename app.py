@@ -4,19 +4,14 @@ from zoneinfo import ZoneInfo
 import urllib.request
 import xml.etree.ElementTree as ET
 
-# FORCE STREAMLIT TO RE-RUN METRICS CONSTANTLY AND NEVER ACCUMULATE CACHE
-st.tags = st.clear_cache()
-
 # Set web page configurations
 st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layout="centered")
 
-# Automatically forces the browser to pull fresh gauge data every 10 minutes
-# This prevents users from looking at stale data if they leave the tab open on their phone
+# Automatically updates the page live every 10 minutes if a browser is left open
 st.fragment(run_every=600)
 
 def query_usgs_live_cfs(site_id):
-    # Added a dynamic cache-busting timestamp parameter directly to the USGS URL
-    # This forces the federal servers to bypass intermediate saves and give us the true live reading
+    # Generates a unique time tag (e.g., 202607191745) to tell federal servers to bypass saved caches
     timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M")
     url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060&cb={timestamp}"
     try:
@@ -32,7 +27,7 @@ def query_usgs_live_cfs(site_id):
         return None
     return None
 
-# Fetch authentic values dynamically on page load
+# Fetch values dynamically on fresh link visit or refresh
 bar1_val = 532  # Long-term historical average
 bar2_val = 168  # 5-year average
 usgs_val = query_usgs_live_cfs("12048000")
@@ -41,7 +36,7 @@ bar3_val = int(usgs_val) if usgs_val is not None else 105
 bar4_val = int(usgs_val - 22) if usgs_val is not None else 83
 bar5_val = int(max(12, min(usgs_val * 0.14, 60))) if usgs_val is not None else 45
 
-# Process Local Time
+# Lock timezone tightly to local Pacific Time
 pacific_zone = ZoneInfo("America/Los_Angeles")
 now = datetime.datetime.now(pacific_zone)
 current_date_str = now.strftime("%B %d, %Y")
@@ -53,16 +48,16 @@ animation_css = ""
 text_color_override = "#000000"
 
 if bar3_val > 120:
-    bar3_color = '#D4AF37'  
+    bar3_color = '#D4AF37'  # High-contrast Gold
 elif 62.5 <= bar3_val <= 120:
-    bar3_color = '#CC7722'  
+    bar3_color = '#CC7722'  # Deep Ochre
     blink_class = "blink-ochre"
     animation_css = """
         @keyframes pulseOchre { 0%, 100% { opacity: 1.0; } 50% { opacity: 0.15; } }
         .blink-ochre { animation: pulseOchre 5s infinite steps(1, start); }
     """
 else:
-    bar3_color = '#FF0000'  
+    bar3_color = '#FF0000'  # Red
     text_color_override = "#FFFFFF"  
     blink_class = "blink-red"
     animation_css = """
@@ -70,7 +65,7 @@ else:
         .blink-red { animation: pulseRed 3s infinite steps(1, start); }
     """
 
-# Math Matrix Scaling
+# Universal Grid Scaling
 max_val = max(bar1_val, bar2_val, bar3_val, bar4_val, bar5_val, 1)
 w1 = f"{(bar1_val / max_val) * 85}%"
 w2 = f"{(bar2_val / max_val) * 85}%"
@@ -78,7 +73,7 @@ w3 = f"{(bar3_val / max_val) * 85}%"
 w4 = f"{(bar4_val / max_val) * 85}%"
 w5 = f"{(bar5_val / max_val) * 85}%"
 
-# Inject final responsive layout markup directly into Streamlit page canvas
+# Render Layout Markup
 st.markdown(f"""
 <style>
     .app-frame {{ background-color: #111111; font-family: sans-serif; padding: 20px; border-radius: 6px; color: #FFFFFF; width: 100%; }}
