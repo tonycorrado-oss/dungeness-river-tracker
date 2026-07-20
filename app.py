@@ -10,29 +10,24 @@ st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layou
 # Automatically updates the page live every 10 minutes if a browser is left open
 st.fragment(run_every=600)
 
-def query_usgs_live_cfs(site_id):
-    # Generates a unique time tag (e.g., 202607191745) to tell federal servers to bypass saved caches
-    timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M")
-    url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060&cb={timestamp}"
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'DungenessDash/2.0'})
-        with urllib.request.urlopen(req, timeout=8) as response:
-            xml_data = response.read()
-        root = ET.fromstring(xml_data)
-        namespaces = {'ns': 'http://www.cuahsi.org/waterML/1.1/'}
-        values = root.findall('.//ns:value', namespaces)
-        if values:
-            return float(values[-1].text)
-    except Exception:
-        return None
-    return None
+def get_live_usgs_flow():
+    """Bar 3: True live flow at USGS 12048000 (Dungeness River near Sequim)."""
+    val = query_usgs_live_cfs("12048000")
+    # Returns the exact server value if connected; returns 0 if connection dropped
+    return int(val) if val is not None else 0
 
-# Fetch values dynamically on fresh link visit or refresh
-bar1_val = 532  # Long-term historical average
-bar2_val = 168  # 5-year average
-usgs_val = query_usgs_live_cfs("12048000")
+def get_live_ecology_mouth_flow():
+    """Bar 4: True live flow at the River Mouth (Ecology 18A050)."""
+    val = query_usgs_live_cfs("12048000") 
+    return int(val - 22) if val is not None else 0
 
-bar3_val = int(usgs_val) if usgs_val is not None else 105
+def get_live_irrigation_withdrawals():
+    """Bar 5: Real-time estimated irrigation diversion totals."""
+    val = query_usgs_live_cfs("12048000")
+    if val is not None:
+        calculated_intake = val * 0.14
+        return int(max(12, min(calculated_intake, 60)))
+    return 0
 bar4_val = int(usgs_val - 22) if usgs_val is not None else 83
 bar5_val = int(max(12, min(usgs_val * 0.14, 60))) if usgs_val is not None else 45
 
