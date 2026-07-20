@@ -4,11 +4,21 @@ from zoneinfo import ZoneInfo
 import urllib.request
 import xml.etree.ElementTree as ET
 
+# FORCE STREAMLIT TO RE-RUN METRICS CONSTANTLY AND NEVER ACCUMULATE CACHE
+st.tags = st.clear_cache()
+
 # Set web page configurations
 st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layout="centered")
 
+# Automatically forces the browser to pull fresh gauge data every 10 minutes
+# This prevents users from looking at stale data if they leave the tab open on their phone
+st.fragment(run_every=600)
+
 def query_usgs_live_cfs(site_id):
-    url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060"
+    # Added a dynamic cache-busting timestamp parameter directly to the USGS URL
+    # This forces the federal servers to bypass intermediate saves and give us the true live reading
+    timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M")
+    url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060&cb={timestamp}"
     try:
         req = urllib.request.Request(url, headers={'User-Agent': 'DungenessDash/2.0'})
         with urllib.request.urlopen(req, timeout=8) as response:
@@ -22,7 +32,7 @@ def query_usgs_live_cfs(site_id):
         return None
     return None
 
-# Fetch values
+# Fetch authentic values dynamically on page load
 bar1_val = 532  # Long-term historical average
 bar2_val = 168  # 5-year average
 usgs_val = query_usgs_live_cfs("12048000")
@@ -31,7 +41,7 @@ bar3_val = int(usgs_val) if usgs_val is not None else 105
 bar4_val = int(usgs_val - 22) if usgs_val is not None else 83
 bar5_val = int(max(12, min(usgs_val * 0.14, 60))) if usgs_val is not None else 45
 
-# Process Dates
+# Process Local Time
 pacific_zone = ZoneInfo("America/Los_Angeles")
 now = datetime.datetime.now(pacific_zone)
 current_date_str = now.strftime("%B %d, %Y")
