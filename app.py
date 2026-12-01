@@ -9,6 +9,7 @@ import streamlit as st
 # Set web page configurations
 st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layout="centered")
 
+
 @st.cache_data(ttl=86400)
 def get_usgs_historical_medians(site_id: str, month: int, day: int):
     """Fetches daily mean discharge history from USGS and calculates true medians for the exact month/day."""
@@ -71,31 +72,57 @@ def query_usgs_live_cfs(site_id: str):
     return None
 
 
-def query_ecology_live_cfs(station_id: str = "18A050"):
-    """Fetches the latest actual flow reading (cfs) from WA Dept of Ecology telemetry."""
-    url = f"https://fortress.wa.gov/ecy/wats/TelemData.aspx?sta={station_id}&d=0"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as response:
-            html_content = response.read().decode("utf-8", errors="ignore")
+def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 120):
+    """
+    Fetches WA Dept of Ecology 15-minute provisional discharge data for Station 18A050
+    and returns the most recent reading within max_age_minutes (default 2 hours).
+    """
+    pacific_zone = ZoneInfo("America/Los_Angeles")
+    now = datetime.datetime.now(pacific_zone)
 
-        # Strip HTML tags to isolate clean table rows and extract the most recent valid cfs reading
-        clean_text = re.sub(r"<[^>]+>", " ", html_content)
-        matches = re.findall(
-            r"\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\s+([\d,]+\.?\d*)",
-            clean_text,
-            re.IGNORECASE,
-        )
-        if matches:
-            return round(float(matches[-1].replace(",", "")), 1)
+    # WA Ecology direct continuous flow telemetry text files (15-min provisional discharge)
+    candidate_urls = [
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_FM.txt",
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_PROV.txt",
+    ]
 
-        # Fallback regex if Ecology formats units inline
-        unit_matches = re.findall(r"([\d,]+\.?\d*)\s*cfs", clean_text, re.IGNORECASE)
-        if unit_matches:
-            return round(float(unit_matches[-1].replace(",", "")), 1)
-    except Exception:
-        return None
-    return None
+    for url in candidate_urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                raw_text = response.read().decode("utf-8", errors="ignore")
+
+            # Scan lines from bottom up to find the latest timestamped discharge value
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            for line in reversed(lines[-200:]):
+                # Match standard Ecology formats: MM/DD/YYYY HH:MM <value> or YYYY-MM-DD HH:MM <value>
+                m = re.search(
+                    r"(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([\d]+\.?\d*)",
+                    line,
+                )
+                if not m:
+                    continue
+
+                date_part, time_part, val_part = m.group(1), m.group(2), m.group(3)
+                try:
+                    flow_val = float(val_part)
+                    if "/" in date_part:
+                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", "%m/%d/%Y %H:%M")
+                    else:
+                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", "%Y-%m-%d %H:%M")
+
+                    reading_dt = dt_naive.replace(tzinfo=pacific_zone)
+                    age_minutes = (now - reading_dt).total_seconds() / 60.0
+
+                    # Accept if reading is not in the future (allowing 5m clock skew) and within 2 hours
+                    if -5 <= age_minutes <= max_age_minutes:
+                        return round(flow_val, 1), reading_dt.strftime("%I:%M %p").lstrip("0")
+                except ValueError:
+                    continue
+        except Exception:
+            continue
+
+    return None, None
 
 
 @st.fragment(run_every=600)
@@ -108,15 +135,20 @@ def render_dungeness_dashboard():
     # 1. Calculate true historical medians for today's exact month & day
     bar1_val, bar2_val, record_years = get_usgs_historical_medians("12048000", now.month, now.day)
 
-    # 2. Fetch live USGS and actual WA Ecology readings
+    # 2. Fetch live USGS and recent WA Ecology reading (within 2-hour window)
     raw_usgs = query_usgs_live_cfs("12048000")
-    raw_ecology = query_ecology_live_cfs("18A050")
+    raw_ecology, ecology_time_str = query_ecology_recent_cfs("18A050", max_age_minutes=120)
 
     bar3_val = raw_usgs if raw_usgs is not None else 0.0
     bar3_label = f"{bar3_val:g} cfs" if raw_usgs is not None else "Offline"
 
     bar4_val = raw_ecology if raw_ecology is not None else 0.0
-    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "No Live Reading"
+    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "No Reading (Last 2h)"
+    ecology_sublabel = (
+        f"Station 18A050 Schoolhouse Rd ({ecology_time_str})"
+        if ecology_time_str
+        else f"Station 18A050 Schoolhouse Rd ({current_date_str})"
+    )
 
     # 3. Bar 3 threshold colors & pulse animations
     blink_class = ""
@@ -182,13 +214,16 @@ def render_dungeness_dashboard():
                 <div class="track-slot"><div id="b3-fill" class="fill-segment {blink_class}"></div><div class="data-readout" style="color: {text_color_override}; text-shadow: 1px 1px 1px rgba(255,255,255,0.1);">{bar3_label}</div></div>
             </div>
             <div class="bar-container">
-                <div class="bar-heading"><strong>Bar 4:</strong> Ecology Mouth Gauge<br><span style="color:#666666;">Station 18A050 Schoolhouse Rd ({current_date_str})</span></div>
+                <div class="bar-heading"><strong>Bar 4:</strong> Ecology Mouth Gauge<br><span style="color:#666666;">{ecology_sublabel}</span></div>
                 <div class="track-slot"><div id="b4-fill" class="fill-segment"></div><div class="data-readout" style="color: #FFFFFF; text-shadow: 1px 1px 2px rgba(0,0,0,0.9);">{bar4_label}</div></div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+
+render_dungeness_dashboard()
 
 
 render_dungeness_dashboard()
