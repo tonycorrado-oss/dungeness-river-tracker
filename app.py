@@ -76,61 +76,63 @@ def query_usgs_live_cfs(site_id: str) -> float | None:
 @st.cache_data(ttl=300, show_spinner=False)
 def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 120) -> tuple[float | None, str | None]:
     """
-    Fetches WA Dept of Ecology continuous flow data for Station 18A050 and returns
-    the most recent valid discharge reading (cfs) recorded within max_age_minutes.
+    Fetches WA Dept of Ecology Freshwater DataStream page/endpoints for Station 18A050
+    and extracts the latest Discharge reading (ft^3/s) within max_age_minutes.
     """
     now = datetime.datetime.now(PACIFIC_TZ)
-    candidate_urls = [
-        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_FM.txt",
-        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_PROV.txt",
-        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_DV.txt",
+    urls = [
+        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails?sta={station_id}",
+        f"https://apps.ecology.wa.gov/continuousflowandwq?station={station_id}",
     ]
 
-    timestamp_pattern = re.compile(
-        r"(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s*(AM|PM)?",
-        re.IGNORECASE,
-    )
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
 
-    for url in candidate_urls:
+    for url in urls:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=12) as response:
-                raw_text = response.read().decode("utf-8", errors="ignore")
+                html = response.read().decode("utf-8", errors="ignore")
 
-            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-            for line in reversed(lines[-250:]):
-                ts_match = timestamp_pattern.search(line)
-                if not ts_match:
-                    continue
+            clean_text = re.sub(r"<[^>]+>", " ", html)
+            clean_text = re.sub(r"\s+", " ", clean_text)
 
-                date_part, time_part, ampm_part = ts_match.group(1), ts_match.group(2), ts_match.group(3)
-                remainder = line[ts_match.end():].strip()
-                if not remainder:
-                    continue
+            # Pattern 1: "Latest values as of MM/DD/YYYY HH:MM AM/PM ... Discharge = XXX.XX ft^3/s"
+            ts_match = re.search(
+                r"Latest values as of\s+(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2}\s*(?:AM|PM))",
+                clean_text,
+                re.IGNORECASE,
+            )
+            dsg_match = re.search(
+                r"Discharge\s*=?\s*([\d,]+\.?\d*)\s*(?:ft\^3/s|cfs)",
+                clean_text,
+                re.IGNORECASE,
+            )
 
-                # Extract numeric tokens following the timestamp (skipping flag codes)
-                numeric_tokens = re.findall(r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])", remainder)
-                if not numeric_tokens:
-                    continue
+            if ts_match and dsg_match:
+                dt_str = f"{ts_match.group(1)} {ts_match.group(2).upper()}"
+                reading_dt = datetime.datetime.strptime(dt_str, "%m/%d/%Y %I:%M %p").replace(tzinfo=PACIFIC_TZ)
+                age_minutes = (now - reading_dt).total_seconds() / 60.0
 
-                try:
-                    if ampm_part:
-                        fmt = "%m/%d/%Y %I:%M %p" if "/" in date_part else "%Y-%m-%d %I:%M %p"
-                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part} {ampm_part.upper()}", fmt)
-                    else:
-                        fmt = "%m/%d/%Y %H:%M" if "/" in date_part else "%Y-%m-%d %H:%M"
-                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", fmt)
+                if -5 <= age_minutes <= max_age_minutes:
+                    flow_val = float(dsg_match.group(1).replace(",", ""))
+                    if flow_val >= 0:
+                        return round(flow_val, 1), reading_dt.strftime("%I:%M %p").lstrip("0")
 
-                    reading_dt = dt_naive.replace(tzinfo=PACIFIC_TZ)
-                    age_minutes = (now - reading_dt).total_seconds() / 60.0
-
-                    if -5 <= age_minutes <= max_age_minutes:
-                        flow_val = float(numeric_tokens[0])
-                        if flow_val >= 0:
-                            formatted_time = reading_dt.strftime("%I:%M %p").lstrip("0")
-                            return round(flow_val, 1), formatted_time
-                except ValueError:
-                    continue
+            # Pattern 2: StationDetails parameter table row ("Discharge ... 1999-11-04 - YYYY-MM-DD ... XXX.XX ft^3/s")
+            table_match = re.search(
+                r"Discharge\s+\d{4}-\d{2}-\d{2}\s*-\s*(\d{4}-\d{2}-\d{2})\s+([\d,]+\.?\d*)\s*(?:ft\^3/s|cfs)",
+                clean_text,
+                re.IGNORECASE,
+            )
+            if table_match:
+                rec_date = datetime.date.fromisoformat(table_match.group(1))
+                if (now.date() - rec_date).days <= 1:
+                    flow_val = float(table_match.group(2).replace(",", ""))
+                    if flow_val >= 0:
+                        return round(flow_val, 1), rec_date.strftime("%b %d")
         except Exception:
             continue
 
@@ -184,7 +186,7 @@ def render_dungeness_dashboard() -> None:
             .blink-red { animation: pulseRed 3s infinite steps(1, start); }
         """
 
-    # 4. Proportional bar widths scaled relative to the highest numeric value
+    # 4. Proportional bar widths scaled relative to the largest numeric value
     max_val = max(bar1_val, bar2_val, bar3_val, bar4_val, 1.0)
     w1 = f"{min(90.0, (bar1_val / max_val) * 90.0):.2f}%"
     w2 = f"{min(90.0, (bar2_val / max_val) * 90.0):.2f}%"
@@ -232,6 +234,10 @@ def render_dungeness_dashboard() -> None:
         """,
         unsafe_allow_html=True,
     )
+
+    if st.button("Refresh Readings Now"):
+        st.cache_data.clear()
+        st.rerun()
 
 
 render_dungeness_dashboard()
