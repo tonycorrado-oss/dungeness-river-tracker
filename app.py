@@ -1,171 +1,160 @@
 import datetime
 import re
 import statistics
-import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import streamlit as st
 
-# Set web page configurations
 st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layout="centered")
 
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
-@st.cache_data(ttl=86400)
-def get_usgs_historical_medians(site_id: str, month: int, day: int):
-    """Fetches daily mean discharge history from USGS and calculates true medians for the exact month/day."""
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def get_usgs_historical_medians(site_id: str, month: int, day: int) -> tuple[float, float, int]:
+    """Calculates true long-term and 3-year daily mean medians for the exact month and day."""
     url = (
         f"https://waterservices.usgs.gov/nwis/dv/?format=rdb"
         f"&sites={site_id}&parameterCd=00060&statCd=00003&startDT=1923-01-01"
     )
-    all_values = []
-    recent_3yr_values = []
-    cutoff_year = datetime.datetime.now(ZoneInfo("America/Los_Angeles")).year - 3
+    all_values: list[float] = []
+    recent_3yr_values: list[float] = []
+    cutoff_year = datetime.datetime.now(PACIFIC_TZ).year - 3
 
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as response:
-            lines = response.read().decode("utf-8").splitlines()
+            lines = response.read().decode("utf-8", errors="ignore").splitlines()
 
         for line in lines:
-            if not line or line.startswith("#") or line.startswith("agency_cd") or line.startswith("5s"):
+            if not line or line.startswith(("#", "agency_cd", "5s")):
                 continue
             parts = line.split("\t")
             if len(parts) < 4:
                 continue
 
-            date_str = parts[2].strip()
-            val_str = parts[3].strip()
-
             try:
-                dt = datetime.date.fromisoformat(date_str)
+                dt = datetime.date.fromisoformat(parts[2].strip())
                 if dt.month == month and dt.day == day:
-                    flow = float(val_str)
-                    all_values.append(flow)
-                    if dt.year >= cutoff_year:
-                        recent_3yr_values.append(flow)
+                    flow = float(parts[3].strip())
+                    if flow >= 0:
+                        all_values.append(flow)
+                        if dt.year >= cutoff_year:
+                            recent_3yr_values.append(flow)
             except ValueError:
                 continue
 
         long_term_median = round(statistics.median(all_values), 1) if all_values else 0.0
         three_yr_median = round(statistics.median(recent_3yr_values), 1) if recent_3yr_values else 0.0
         return long_term_median, three_yr_median, len(all_values)
-
     except Exception:
         return 0.0, 0.0, 0
 
 
-def query_usgs_live_cfs(site_id: str):
-    """Fetches the latest instantaneous flow (cfs) from the USGS WaterML API."""
+@st.cache_data(ttl=300, show_spinner=False)
+def query_usgs_live_cfs(site_id: str) -> float | None:
+    """Fetches the latest instantaneous discharge (cfs) from the USGS WaterML API."""
     url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as response:
+        with urllib.request.urlopen(req, timeout=10) as response:
             xml_data = response.read()
 
         root = ET.fromstring(xml_data)
         ns = {"ns": "http://www.cuahsi.org/waterML/1.1/"}
-        values = root.findall(".//ns:value", ns)
-        if values and values[-1].text is not None:
-            return round(float(values[-1].text), 1)
+        for elem in reversed(root.findall(".//ns:value", ns)):
+            if elem.text is not None:
+                val = float(elem.text.strip())
+                if val >= 0:
+                    return round(val, 1)
     except Exception:
         return None
     return None
 
 
-def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 120):
+@st.cache_data(ttl=300, show_spinner=False)
+def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 120) -> tuple[float | None, str | None]:
     """
-    Fetches WA Dept of Ecology 15-minute provisional discharge data for Station 18A050,
-    returns the most recent reading within max_age_minutes (default 2 hours), and
-    captures diagnostic metadata (HTTP status, checked timestamp, and last 3 raw lines).
+    Fetches WA Dept of Ecology continuous flow data for Station 18A050 and returns
+    the most recent valid discharge reading (cfs) recorded within max_age_minutes.
     """
-    pacific_zone = ZoneInfo("America/Los_Angeles")
-    now = datetime.datetime.now(pacific_zone)
-    checked_at_str = now.strftime("%Y-%m-%d %I:%M:%S %p %Z")
-
+    now = datetime.datetime.now(PACIFIC_TZ)
     candidate_urls = [
         f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_FM.txt",
         f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_PROV.txt",
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_DV.txt",
     ]
 
-    diag = {
-        "checked_at": checked_at_str,
-        "url": candidate_urls[0],
-        "http_status": "No Response",
-        "last_lines": [],
-        "note": "No matching reading within 2-hour window.",
-    }
+    timestamp_pattern = re.compile(
+        r"(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s*(AM|PM)?",
+        re.IGNORECASE,
+    )
 
     for url in candidate_urls:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=10) as response:
-                status_code = response.getcode()
+            with urllib.request.urlopen(req, timeout=12) as response:
                 raw_text = response.read().decode("utf-8", errors="ignore")
 
             lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
-            diag["url"] = url
-            diag["http_status"] = f"HTTP {status_code}"
-            diag["last_lines"] = lines[-3:] if lines else ["(Empty response body)"]
-
-            # Scan lines from bottom up to find the latest timestamped discharge value
-            for line in reversed(lines[-200:]):
-                m = re.search(
-                    r"(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s+([\d]+\.?\d*)",
-                    line,
-                )
-                if not m:
+            for line in reversed(lines[-250:]):
+                ts_match = timestamp_pattern.search(line)
+                if not ts_match:
                     continue
 
-                date_part, time_part, val_part = m.group(1), m.group(2), m.group(3)
-                try:
-                    flow_val = float(val_part)
-                    if "/" in date_part:
-                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", "%m/%d/%Y %H:%M")
-                    else:
-                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", "%Y-%m-%d %H:%M")
+                date_part, time_part, ampm_part = ts_match.group(1), ts_match.group(2), ts_match.group(3)
+                remainder = line[ts_match.end():].strip()
+                if not remainder:
+                    continue
 
-                    reading_dt = dt_naive.replace(tzinfo=pacific_zone)
+                # Extract numeric tokens following the timestamp (skipping flag codes)
+                numeric_tokens = re.findall(r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])", remainder)
+                if not numeric_tokens:
+                    continue
+
+                try:
+                    if ampm_part:
+                        fmt = "%m/%d/%Y %I:%M %p" if "/" in date_part else "%Y-%m-%d %I:%M %p"
+                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part} {ampm_part.upper()}", fmt)
+                    else:
+                        fmt = "%m/%d/%Y %H:%M" if "/" in date_part else "%Y-%m-%d %H:%M"
+                        dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", fmt)
+
+                    reading_dt = dt_naive.replace(tzinfo=PACIFIC_TZ)
                     age_minutes = (now - reading_dt).total_seconds() / 60.0
 
                     if -5 <= age_minutes <= max_age_minutes:
-                        formatted_time = reading_dt.strftime("%I:%M %p").lstrip("0")
-                        diag["note"] = f"Parsed {flow_val:g} cfs at {formatted_time} ({int(round(age_minutes))} min old)."
-                        return round(flow_val, 1), formatted_time, diag
+                        flow_val = float(numeric_tokens[0])
+                        if flow_val >= 0:
+                            formatted_time = reading_dt.strftime("%I:%M %p").lstrip("0")
+                            return round(flow_val, 1), formatted_time
                 except ValueError:
                     continue
+        except Exception:
+            continue
 
-        except urllib.error.HTTPError as e:
-            diag["url"] = url
-            diag["http_status"] = f"HTTP {e.code} ({e.reason})"
-            diag["note"] = "Server returned an HTTP error."
-        except Exception as e:
-            diag["url"] = url
-            diag["http_status"] = f"Connection Error ({type(e).__name__})"
-            diag["note"] = str(e)
-
-    return None, None, diag
+    return None, None
 
 
 @st.fragment(run_every=600)
-def render_dungeness_dashboard():
-    pacific_zone = ZoneInfo("America/Los_Angeles")
-    now = datetime.datetime.now(pacific_zone)
+def render_dungeness_dashboard() -> None:
+    now = datetime.datetime.now(PACIFIC_TZ)
     current_date_str = now.strftime("%B %d, %Y")
     month_day_str = now.strftime("%B %d")
 
-    # 1. Calculate true historical medians for today's exact month & day
+    # 1. Historical medians for today's exact month & day
     bar1_val, bar2_val, record_years = get_usgs_historical_medians("12048000", now.month, now.day)
 
-    # 2. Fetch live USGS and recent WA Ecology reading (within 2-hour window)
+    # 2. Live USGS and recent WA Ecology reading (< 2 hours old)
     raw_usgs = query_usgs_live_cfs("12048000")
-    raw_ecology, ecology_time_str, ecology_diag = query_ecology_recent_cfs("18A050", max_age_minutes=120)
+    raw_ecology, ecology_time_str = query_ecology_recent_cfs("18A050", max_age_minutes=120)
 
     bar3_val = raw_usgs if raw_usgs is not None else 0.0
     bar3_label = f"{bar3_val:g} cfs" if raw_usgs is not None else "Offline"
 
     bar4_val = raw_ecology if raw_ecology is not None else 0.0
-    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "No Reading (Last 2h)"
+    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "No Reading (< 2h)"
     ecology_sublabel = (
         f"Station 18A050 Schoolhouse Rd ({ecology_time_str})"
         if ecology_time_str
@@ -178,16 +167,16 @@ def render_dungeness_dashboard():
     text_color_override = "#000000"
 
     if bar3_val > 120:
-        bar3_color = "#D4AF37"  # Gold
+        bar3_color = "#D4AF37"
     elif 62.5 <= bar3_val <= 120:
-        bar3_color = "#CC7722"  # Deep Ochre
+        bar3_color = "#CC7722"
         blink_class = "blink-ochre"
         animation_css = """
             @keyframes pulseOchre { 0%, 100% { opacity: 1.0; } 50% { opacity: 0.15; } }
             .blink-ochre { animation: pulseOchre 5s infinite steps(1, start); }
         """
     else:
-        bar3_color = "#FF0000"  # Red
+        bar3_color = "#FF0000"
         text_color_override = "#FFFFFF"
         blink_class = "blink-red"
         animation_css = """
@@ -195,19 +184,19 @@ def render_dungeness_dashboard():
             .blink-red { animation: pulseRed 3s infinite steps(1, start); }
         """
 
-    # 4. Proportional bar lengths scaled against the largest numeric value
+    # 4. Proportional bar widths scaled relative to the highest numeric value
     max_val = max(bar1_val, bar2_val, bar3_val, bar4_val, 1.0)
-    w1 = f"{(bar1_val / max_val) * 90:.2f}%"
-    w2 = f"{(bar2_val / max_val) * 90:.2f}%"
-    w3 = f"{(bar3_val / max_val) * 90:.2f}%"
-    w4 = f"{(bar4_val / max_val) * 90:.2f}%"
+    w1 = f"{min(90.0, (bar1_val / max_val) * 90.0):.2f}%"
+    w2 = f"{min(90.0, (bar2_val / max_val) * 90.0):.2f}%"
+    w3 = f"{min(90.0, (bar3_val / max_val) * 90.0):.2f}%"
+    w4 = f"{min(90.0, (bar4_val / max_val) * 90.0):.2f}%"
 
     years_note = f"{record_years}-Year Record Pool" if record_years > 0 else "Historical Record Pool"
 
     st.markdown(
         f"""
         <style>
-            .app-frame {{ background-color: #111111; font-family: sans-serif; padding: 20px; border-radius: 6px; color: #FFFFFF; width: 100%; margin-bottom: 14px; }}
+            .app-frame {{ background-color: #111111; font-family: sans-serif; padding: 20px; border-radius: 6px; color: #FFFFFF; width: 100%; }}
             .app-header {{ font-size: 16px; font-weight: bold; margin-bottom: 25px; border-bottom: 1px solid #282828; padding-bottom: 12px; color: #E6E6E6; }}
             .bar-container {{ margin-bottom: 22px; display: flex; flex-wrap: wrap; align-items: center; }}
             .bar-heading {{ width: 100%; max-width: 260px; font-size: 13px; color: #B0B0B0; line-height: 1.4; margin-bottom: 5px; }}
@@ -243,17 +232,6 @@ def render_dungeness_dashboard():
         """,
         unsafe_allow_html=True,
     )
-
-    # Collapsible diagnostic panel below the bars
-    with st.expander("Telemetry Feed Diagnostics — WA Ecology Station 18A050", expanded=False):
-        st.markdown(
-            f"- **Checked At:** `{ecology_diag['checked_at']}`\n"
-            f"- **HTTP Status:** `{ecology_diag['http_status']}`\n"
-            f"- **Endpoint:** `{ecology_diag['url']}`\n"
-            f"- **Parser Note:** {ecology_diag['note']}"
-        )
-        raw_preview = "\n".join(ecology_diag["last_lines"]) if ecology_diag["last_lines"] else "No lines returned."
-        st.code(raw_preview, language="text")
 
 
 render_dungeness_dashboard()
