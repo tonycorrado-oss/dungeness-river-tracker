@@ -1,6 +1,8 @@
 import datetime
+import json
 import re
 import statistics
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
@@ -9,6 +11,11 @@ import streamlit as st
 st.set_page_config(page_title="Dungeness Basin Tracker", page_icon="🌊", layout="centered")
 
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+
+
+def get_water_year(dt: datetime.datetime) -> int:
+    """USGS/Ecology water year starts October 1 (Oct-Dec belong to next calendar year)."""
+    return dt.year + 1 if dt.month >= 10 else dt.year
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -53,8 +60,8 @@ def get_usgs_historical_medians(site_id: str, month: int, day: int) -> tuple[flo
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def query_usgs_live_cfs(site_id: str) -> float | None:
-    """Fetches the latest instantaneous discharge (cfs) from the USGS WaterML API."""
+def query_usgs_live_cfs(site_id: str) -> tuple[float | None, str | None]:
+    """Fetches the latest instantaneous discharge (cfs) and timestamp from USGS WaterML API."""
     url = f"https://waterservices.usgs.gov/nwis/iv/?format=waterml,1.1&sites={site_id}&parameterCd=00060"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -67,41 +74,119 @@ def query_usgs_live_cfs(site_id: str) -> float | None:
             if elem.text is not None:
                 val = float(elem.text.strip())
                 if val >= 0:
-                    return round(val, 1)
+                    ts_attr = elem.attrib.get("dateTime")
+                    ts_label = None
+                    if ts_attr:
+                        dt_parsed = datetime.datetime.fromisoformat(ts_attr).astimezone(PACIFIC_TZ)
+                        ts_label = dt_parsed.strftime("%b %d, %I:%M %p").replace(" 0", " ")
+                    return round(val, 1), ts_label
     except Exception:
-        return None
-    return None
+        return None, None
+    return None, None
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 120) -> tuple[float | None, str | None]:
+def query_ecology_latest_cfs(station_id: str = "18A050") -> tuple[float | None, str | None]:
     """
-    Fetches WA Dept of Ecology Freshwater DataStream page/endpoints for Station 18A050
-    and extracts the latest Discharge reading (ft^3/s) within max_age_minutes.
+    Fetches the latest available discharge reading (ft^3/s) and timestamp for WA Ecology
+    Station 18A050 across Freshwater DataStream endpoints and water-year continuous files.
     """
     now = datetime.datetime.now(PACIFIC_TZ)
-    urls = [
+    wy = get_water_year(now)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Accept": "application/json, text/plain, text/html, */*",
+    }
+
+    # 1. Try WA Ecology Water-Year continuous discharge files (15-min provisional & daily)
+    wy_urls = [
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_{wy}_DSG_FM.txt",
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_{wy}_DSG_DV.txt",
+        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_DSG_FM.txt",
+    ]
+
+    ts_line_re = re.compile(
+        r"(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})(?::\d{2})?\s*(AM|PM)?",
+        re.IGNORECASE,
+    )
+
+    for url in wy_urls:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=10) as response:
+                raw_text = response.read().decode("utf-8", errors="ignore")
+
+            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            for line in reversed(lines[-300:]):
+                m = ts_line_re.search(line)
+                if not m:
+                    continue
+                remainder = line[m.end():].strip()
+                nums = re.findall(r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])", remainder)
+                if not nums:
+                    continue
+                flow_val = float(nums[0])
+                if flow_val < 0:
+                    continue
+
+                date_part, time_part, ampm = m.group(1), m.group(2), m.group(3)
+                if ampm:
+                    fmt = "%m/%d/%Y %I:%M %p" if "/" in date_part else "%Y-%m-%d %I:%M %p"
+                    dt_naive = datetime.datetime.strptime(f"{date_part} {time_part} {ampm.upper()}", fmt)
+                else:
+                    fmt = "%m/%d/%Y %H:%M" if "/" in date_part else "%Y-%m-%d %H:%M"
+                    dt_naive = datetime.datetime.strptime(f"{date_part} {time_part}", fmt)
+
+                label = dt_naive.strftime("%b %d, %I:%M %p").replace(" 0", " ")
+                return round(flow_val, 1), label
+        except Exception:
+            continue
+
+    # 2. Try Freshwater DataStream JSON / StationDetails endpoints
+    start_dt = (now - datetime.timedelta(days=3)).strftime("%Y-%m-%d")
+    end_dt = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    api_urls = [
+        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails/GetStationData?stationCode={station_id}&parameter=Discharge&startDate={start_dt}&endDate={end_dt}",
+        f"https://apps.ecology.wa.gov/continuousflowandwq/api/StationData?station={station_id}&parameter=Discharge",
         f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails?sta={station_id}",
         f"https://apps.ecology.wa.gov/continuousflowandwq?station={station_id}",
     ]
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
-
-    for url in urls:
+    for url in api_urls:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=12) as response:
-                html = response.read().decode("utf-8", errors="ignore")
+            with urllib.request.urlopen(req, timeout=10) as response:
+                body = response.read().decode("utf-8", errors="ignore")
 
-            clean_text = re.sub(r"<[^>]+>", " ", html)
-            clean_text = re.sub(r"\s+", " ", clean_text)
+            # Check if response is JSON array/dict with timestamped points
+            stripped = body.strip()
+            if stripped.startswith(("{", "[")):
+                payload = json.loads(stripped)
+                records = payload if isinstance(payload, list) else payload.get("data", [])
+                for item in reversed(records):
+                    if not isinstance(item, dict):
+                        continue
+                    val = item.get("value") or item.get("Value") or item.get("y") or item.get("discharge")
+                    ts = item.get("dateTime") or item.get("DateTime") or item.get("timestamp") or item.get("x")
+                    if val is not None:
+                        flow_val = float(val)
+                        if flow_val >= 0:
+                            label = "Latest Telemetry"
+                            if isinstance(ts, (int, float)) and ts > 1e11:
+                                dt_obj = datetime.datetime.fromtimestamp(ts / 1000.0, tz=PACIFIC_TZ)
+                                label = dt_obj.strftime("%b %d, %I:%M %p").replace(" 0", " ")
+                            elif isinstance(ts, str):
+                                try:
+                                    dt_obj = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(PACIFIC_TZ)
+                                    label = dt_obj.strftime("%b %d, %I:%M %p").replace(" 0", " ")
+                                except ValueError:
+                                    label = ts[:16]
+                            return round(flow_val, 1), label
 
-            # Pattern 1: "Latest values as of MM/DD/YYYY HH:MM AM/PM ... Discharge = XXX.XX ft^3/s"
+            # Parse HTML/text patterns from Freshwater DataStream pages
+            clean_text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body))
             ts_match = re.search(
-                r"Latest values as of\s+(\d{1,2}/\d{1,2}/\d{4})\s+(\d{1,2}:\d{2}\s*(?:AM|PM))",
+                r"Latest values as of\s+(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
                 clean_text,
                 re.IGNORECASE,
             )
@@ -110,29 +195,21 @@ def query_ecology_recent_cfs(station_id: str = "18A050", max_age_minutes: int = 
                 clean_text,
                 re.IGNORECASE,
             )
+            if dsg_match:
+                flow_val = float(dsg_match.group(1).replace(",", ""))
+                if flow_val >= 0:
+                    label = ts_match.group(1) if ts_match else "Latest Available"
+                    return round(flow_val, 1), label
 
-            if ts_match and dsg_match:
-                dt_str = f"{ts_match.group(1)} {ts_match.group(2).upper()}"
-                reading_dt = datetime.datetime.strptime(dt_str, "%m/%d/%Y %I:%M %p").replace(tzinfo=PACIFIC_TZ)
-                age_minutes = (now - reading_dt).total_seconds() / 60.0
-
-                if -5 <= age_minutes <= max_age_minutes:
-                    flow_val = float(dsg_match.group(1).replace(",", ""))
-                    if flow_val >= 0:
-                        return round(flow_val, 1), reading_dt.strftime("%I:%M %p").lstrip("0")
-
-            # Pattern 2: StationDetails parameter table row ("Discharge ... 1999-11-04 - YYYY-MM-DD ... XXX.XX ft^3/s")
             table_match = re.search(
                 r"Discharge\s+\d{4}-\d{2}-\d{2}\s*-\s*(\d{4}-\d{2}-\d{2})\s+([\d,]+\.?\d*)\s*(?:ft\^3/s|cfs)",
                 clean_text,
                 re.IGNORECASE,
             )
             if table_match:
-                rec_date = datetime.date.fromisoformat(table_match.group(1))
-                if (now.date() - rec_date).days <= 1:
-                    flow_val = float(table_match.group(2).replace(",", ""))
-                    if flow_val >= 0:
-                        return round(flow_val, 1), rec_date.strftime("%b %d")
+                flow_val = float(table_match.group(2).replace(",", ""))
+                if flow_val >= 0:
+                    return round(flow_val, 1), table_match.group(1)
         except Exception:
             continue
 
@@ -148,15 +225,28 @@ def render_dungeness_dashboard() -> None:
     # 1. Historical medians for today's exact month & day
     bar1_val, bar2_val, record_years = get_usgs_historical_medians("12048000", now.month, now.day)
 
-    # 2. Live USGS and recent WA Ecology reading (< 2 hours old)
-    raw_usgs = query_usgs_live_cfs("12048000")
-    raw_ecology, ecology_time_str = query_ecology_recent_cfs("18A050", max_age_minutes=120)
+    # 2. Live USGS and latest available WA Ecology reading (no 2-hour cutoff)
+    raw_usgs, usgs_time_str = query_usgs_live_cfs("12048000")
+    raw_ecology, ecology_time_str = query_ecology_latest_cfs("18A050")
+
+    # Persist last known Ecology reading in session_state as a fail-safe
+    if raw_ecology is not None:
+        st.session_state["last_ecology_val"] = raw_ecology
+        st.session_state["last_ecology_time"] = ecology_time_str
+    elif "last_ecology_val" in st.session_state:
+        raw_ecology = st.session_state["last_ecology_val"]
+        ecology_time_str = st.session_state.get("last_ecology_time")
 
     bar3_val = raw_usgs if raw_usgs is not None else 0.0
     bar3_label = f"{bar3_val:g} cfs" if raw_usgs is not None else "Offline"
+    usgs_sublabel = (
+        f"Gauge 12048000 Near Sequim ({usgs_time_str})"
+        if usgs_time_str
+        else f"Gauge 12048000 Near Sequim ({current_date_str})"
+    )
 
     bar4_val = raw_ecology if raw_ecology is not None else 0.0
-    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "No Reading (< 2h)"
+    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "Feed Unavailable"
     ecology_sublabel = (
         f"Station 18A050 Schoolhouse Rd ({ecology_time_str})"
         if ecology_time_str
@@ -186,7 +276,7 @@ def render_dungeness_dashboard() -> None:
             .blink-red { animation: pulseRed 3s infinite steps(1, start); }
         """
 
-    # 4. Proportional bar widths scaled relative to the largest numeric value
+    # 4. Proportional bar widths scaled relative to the highest numeric value
     max_val = max(bar1_val, bar2_val, bar3_val, bar4_val, 1.0)
     w1 = f"{min(90.0, (bar1_val / max_val) * 90.0):.2f}%"
     w2 = f"{min(90.0, (bar2_val / max_val) * 90.0):.2f}%"
@@ -223,7 +313,7 @@ def render_dungeness_dashboard() -> None:
                 <div class="track-slot"><div id="b2-fill" class="fill-segment"></div><div class="data-readout" style="color: #FFFFFF; text-shadow: 1px 1px 2px rgba(0,0,0,0.9);">{bar2_val:g} cfs</div></div>
             </div>
             <div class="bar-container">
-                <div class="bar-heading"><strong>Bar 3:</strong> Current Live Flow (USGS)<br><span style="color:#666666;">Gauge 12048000 Near Sequim ({current_date_str})</span></div>
+                <div class="bar-heading"><strong>Bar 3:</strong> Current Live Flow (USGS)<br><span style="color:#666666;">{usgs_sublabel}</span></div>
                 <div class="track-slot"><div id="b3-fill" class="fill-segment {blink_class}"></div><div class="data-readout" style="color: {text_color_override}; text-shadow: 1px 1px 1px rgba(255,255,255,0.1);">{bar3_label}</div></div>
             </div>
             <div class="bar-container">
