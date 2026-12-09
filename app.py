@@ -85,67 +85,101 @@ def query_usgs_live_cfs(site_id: str) -> tuple[float | None, datetime.datetime |
     return None, None
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def query_usgs_flow_for_date(site_id: str, target_date: datetime.date) -> float | None:
-    """Fetches USGS daily mean (or nearest instantaneous) flow for an exact historical date."""
-    date_iso = target_date.isoformat()
-    dv_url = (
-        f"https://waterservices.usgs.gov/nwis/dv/?format=rdb"
-        f"&sites={site_id}&parameterCd=00060&statCd=00003&startDT={date_iso}&endDT={date_iso}"
-    )
-    try:
-        req = urllib.request.Request(dv_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as response:
-            for line in response.read().decode("utf-8", errors="ignore").splitlines():
-                if not line or line.startswith(("#", "agency_cd", "5s")):
-                    continue
-                parts = line.split("\t")
-                if len(parts) >= 4:
-                    val = float(parts[3].strip())
-                    if val >= 0:
-                        return round(val, 1)
-    except Exception:
-        pass
-    return None
-
-
 @st.cache_data(ttl=300, show_spinner=False)
-def query_ecology_latest_cfs(station_id: str = "18A050") -> tuple[float | None, datetime.datetime | None]:
+def query_ecology_today_cfs(
+    station_id: str = "18A050",
+    enquiry_date: datetime.date | None = None,
+) -> tuple[float | None, datetime.datetime | None]:
     """
-    Fetches the latest available discharge reading (cfs) and Pacific datetime for WA Ecology
-    Station 18A050, inspecting column headers so Discharge is isolated from Stage/Flags.
+    Fetches WA Ecology Station 18A050 discharge strictly matching enquiry_date (today).
+    Rejects any historical/stale dates (such as June 11) so only same-day telemetry is shown.
     """
     now = datetime.datetime.now(PACIFIC_TZ)
+    target_date = enquiry_date or now.date()
     wy = get_water_year(now)
+    start_str = target_date.isoformat()
+    end_str = (target_date + datetime.timedelta(days=1)).isoformat()
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
-        "Accept": "application/json, text/plain, text/html, */*",
+        "Accept": "application/json, text/csv, text/plain, text/html, */*",
     }
 
-    # Check current water year and prior water year files in case of Oct rollover lag
+    def matches_enquiry_date(dt_candidate: datetime.datetime) -> bool:
+        return dt_candidate.date() == target_date
+
+    # 1. Try Freshwater DataStream JSON / CSV endpoints filtered to today's enquiry date
+    api_urls = [
+        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails/GetStationData?stationCode={station_id}&parameter=Discharge&startDate={start_str}&endDate={end_str}",
+        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails/ExportData?stationCode={station_id}&parameter=Discharge&startDate={start_str}&endDate={end_str}&format=csv",
+        f"https://apps.ecology.wa.gov/continuousflowandwq/api/StationData?station={station_id}&parameter=Discharge&startDate={start_str}&endDate={end_str}",
+    ]
+
+    for url in api_urls:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as response:
+                body = response.read().decode("utf-8", errors="ignore").strip()
+
+            if body.startswith(("{", "[")):
+                payload = json.loads(body)
+                records = payload if isinstance(payload, list) else payload.get("data", [])
+                for item in reversed(records):
+                    if not isinstance(item, dict):
+                        continue
+                    val = item.get("value") if item.get("value") is not None else item.get("Value", item.get("y"))
+                    ts = item.get("dateTime") or item.get("DateTime") or item.get("timestamp") or item.get("x")
+                    if val is None or ts is None:
+                        continue
+                    flow_val = float(val)
+                    if flow_val < 0:
+                        continue
+
+                    dt_obj = None
+                    if isinstance(ts, (int, float)) and ts > 1e11:
+                        dt_obj = datetime.datetime.fromtimestamp(ts / 1000.0, tz=PACIFIC_TZ)
+                    elif isinstance(ts, str):
+                        try:
+                            dt_obj = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                            dt_obj = (
+                                dt_obj.replace(tzinfo=PACIFIC_TZ)
+                                if dt_obj.tzinfo is None
+                                else dt_obj.astimezone(PACIFIC_TZ)
+                            )
+                        except ValueError:
+                            for fmt in ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                                try:
+                                    dt_obj = datetime.datetime.strptime(ts.strip(), fmt).replace(tzinfo=PACIFIC_TZ)
+                                    break
+                                except ValueError:
+                                    continue
+
+                    if dt_obj and matches_enquiry_date(dt_obj):
+                        return round(flow_val, 1), dt_obj
+        except Exception:
+            continue
+
+    # 2. Scan WA Ecology Water-Year continuous discharge files strictly for today's enquiry_date
     wy_urls = [
         f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_{wy}_DSG_FM.txt",
         f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_{wy}_DSG_DV.txt",
-        f"https://apps.ecology.wa.gov/ContinuousFlowAndWQ/StationData/Prod/{station_id}/{station_id}_{wy - 1}_DSG_FM.txt",
     ]
 
     for url in wy_urls:
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=12) as response:
-                raw_text = response.read().decode("utf-8", errors="ignore")
+                lines = [ln.strip() for ln in response.read().decode("utf-8", errors="ignore").splitlines() if ln.strip()]
 
-            lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
             if not lines:
                 continue
 
-            # Detect Discharge column index if a tab/space header row is present
             dsg_col_idx = None
-            for hdr_line in lines[:40]:
-                if re.search(r"\b(discharge|flow|dsg|cfs)\b", hdr_line, re.IGNORECASE) and re.search(
-                    r"\bdate\b", hdr_line, re.IGNORECASE
+            for hdr_line in lines[:50]:
+                if re.search(r"\bdate\b", hdr_line, re.IGNORECASE) and re.search(
+                    r"\b(discharge|flow|dsg|cfs)\b", hdr_line, re.IGNORECASE
                 ):
-                    cols = re.split(r"\t+|\s{2,}", hdr_line.strip())
+                    cols = re.split(r"\t+|\s{2,}", hdr_line)
                     for idx, col_name in enumerate(cols):
                         if re.search(r"(discharge|flow|dsg|cfs)", col_name, re.IGNORECASE):
                             dsg_col_idx = idx
@@ -153,16 +187,10 @@ def query_ecology_latest_cfs(station_id: str = "18A050") -> tuple[float | None, 
                     if dsg_col_idx is not None:
                         break
 
-            for line in reversed(lines[-400:]):
-                if line.startswith(("#", "Date", "DATE", "Station", "Parameter")):
+            for line in reversed(lines):
+                if line.startswith(("#", "Date", "DATE", "Station", "Parameter", "---")):
                     continue
 
-                # Split by tabs or 2+ spaces first, falling back to whitespace
-                cols = re.split(r"\t+|\s{2,}", line)
-                if len(cols) < 2:
-                    cols = line.split()
-
-                # Parse timestamp from the start of the line
                 ts_match = re.match(
                     r"^(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2})(?::\d{2})?\s*(AM|PM)?)?",
                     line,
@@ -171,26 +199,7 @@ def query_ecology_latest_cfs(station_id: str = "18A050") -> tuple[float | None, 
                 if not ts_match:
                     continue
 
-                date_part = ts_match.group(1)
-                time_part = ts_match.group(2)
-                ampm_part = ts_match.group(3)
-
-                # Extract discharge value using header index if known, else first valid flow number after timestamp
-                flow_val = None
-                if dsg_col_idx is not None and dsg_col_idx < len(cols):
-                    m_num = re.search(r"(\d+(?:\.\d+)?)", cols[dsg_col_idx])
-                    if m_num:
-                        flow_val = float(m_num.group(1))
-
-                if flow_val is None:
-                    remainder = line[ts_match.end():].strip()
-                    nums = re.findall(r"(?<![A-Za-z0-9_.-])(\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])", remainder)
-                    if nums:
-                        flow_val = float(nums[0])
-
-                if flow_val is None or flow_val < 0:
-                    continue
-
+                date_part, time_part, ampm_part = ts_match.group(1), ts_match.group(2), ts_match.group(3)
                 if time_part:
                     if ampm_part:
                         fmt = "%m/%d/%Y %I:%M %p" if "/" in date_part else "%Y-%m-%d %I:%M %p"
@@ -202,84 +211,73 @@ def query_ecology_latest_cfs(station_id: str = "18A050") -> tuple[float | None, 
                     fmt = "%m/%d/%Y" if "/" in date_part else "%Y-%m-%d"
                     dt_naive = datetime.datetime.strptime(date_part, fmt).replace(hour=12, minute=0)
 
-                return round(flow_val, 1), dt_naive.replace(tzinfo=PACIFIC_TZ)
+                dt_candidate = dt_naive.replace(tzinfo=PACIFIC_TZ)
+                if not matches_enquiry_date(dt_candidate):
+                    continue
+
+                cols = re.split(r"\t+|\s{2,}", line)
+                flow_val = None
+                if dsg_col_idx is not None and dsg_col_idx < len(cols):
+                    m_num = re.search(r"^(\d+(?:\.\d+)?)$", cols[dsg_col_idx].strip())
+                    if m_num:
+                        flow_val = float(m_num.group(1))
+
+                if flow_val is None:
+                    remainder = line[ts_match.end():].strip()
+                    for tok in re.split(r"[\t\s,]+", remainder):
+                        if re.match(r"^\d+(?:\.\d+)?$", tok):
+                            flow_val = float(tok)
+                            break
+
+                if flow_val is not None and flow_val >= 0:
+                    return round(flow_val, 1), dt_candidate
         except Exception:
             continue
 
-    # Fallback: Freshwater DataStream StationDetails / JSON endpoints
-    start_dt = (now - datetime.timedelta(days=5)).strftime("%Y-%m-%d")
-    end_dt = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    api_urls = [
-        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails/GetStationData?stationCode={station_id}&parameter=Discharge&startDate={start_dt}&endDate={end_dt}",
-        f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails?sta={station_id}",
-    ]
+    # 3. Check Freshwater DataStream StationDetails HTML & embedded JSON strictly for today's enquiry_date
+    try:
+        details_url = f"https://apps.ecology.wa.gov/continuousflowandwq/StationDetails?sta={station_id}"
+        req = urllib.request.Request(details_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=12) as response:
+            html = response.read().decode("utf-8", errors="ignore")
 
-    for url in api_urls:
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as response:
-                body = response.read().decode("utf-8", errors="ignore")
-
-            stripped = body.strip()
-            if stripped.startswith(("{", "[")):
-                payload = json.loads(stripped)
-                records = payload if isinstance(payload, list) else payload.get("data", [])
-                for item in reversed(records):
-                    if not isinstance(item, dict):
-                        continue
-                    val = item.get("value") or item.get("Value") or item.get("y") or item.get("discharge")
-                    ts = item.get("dateTime") or item.get("DateTime") or item.get("timestamp") or item.get("x")
-                    if val is not None:
-                        flow_val = float(val)
-                        if flow_val >= 0:
-                            dt_obj = now
-                            if isinstance(ts, (int, float)) and ts > 1e11:
-                                dt_obj = datetime.datetime.fromtimestamp(ts / 1000.0, tz=PACIFIC_TZ)
-                            elif isinstance(ts, str):
-                                try:
-                                    dt_obj = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone(PACIFIC_TZ)
-                                except ValueError:
-                                    pass
-                            return round(flow_val, 1), dt_obj
-
-            clean_text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body))
-            ts_match = re.search(
-                r"Latest values as of\s+(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
-                clean_text,
-                re.IGNORECASE,
-            )
-            dsg_match = re.search(
-                r"Discharge\s*=?\s*([\d,]+\.?\d*)\s*(?:ft\^3/s|cfs)",
-                clean_text,
-                re.IGNORECASE,
-            )
-            if dsg_match:
-                flow_val = float(dsg_match.group(1).replace(",", ""))
-                if flow_val >= 0:
-                    dt_obj = (
-                        datetime.datetime.strptime(ts_match.group(1).upper(), "%m/%d/%Y %I:%M %p").replace(tzinfo=PACIFIC_TZ)
-                        if ts_match
-                        else now
-                    )
-                    return round(flow_val, 1), dt_obj
-        except Exception:
-            continue
+        clean_text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+        ts_match = re.search(
+            r"Latest values as of\s+(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))",
+            clean_text,
+            re.IGNORECASE,
+        )
+        dsg_match = re.search(
+            r"Discharge\s*=?\s*([\d,]+\.?\d*)\s*(?:ft\^3/s|cfs)",
+            clean_text,
+            re.IGNORECASE,
+        )
+        if ts_match and dsg_match:
+            dt_candidate = datetime.datetime.strptime(
+                ts_match.group(1).upper(), "%m/%d/%Y %I:%M %p"
+            ).replace(tzinfo=PACIFIC_TZ)
+            flow_val = float(dsg_match.group(1).replace(",", ""))
+            if flow_val >= 0 and matches_enquiry_date(dt_candidate):
+                return round(flow_val, 1), dt_candidate
+    except Exception:
+        pass
 
     return None, None
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def query_dungeness_snotel(target_date: datetime.date) -> tuple[float | None, float | None, str]:
+def query_dungeness_snotel(enquiry_date: datetime.date) -> tuple[float | None, float | None, str]:
     """
     Fetches Dungeness SNOTEL (Station 943:WA:SNTL) Snow Water Equivalent (WTEQ, inches)
-    and Snow Depth (SNWD, inches) for the commensurate date via NRCS AWDB Report Generator.
+    and Snow Depth (SNWD, inches) strictly for enquiry_date via NRCS AWDB Report Generator.
     """
-    start_str = (target_date - datetime.timedelta(days=3)).isoformat()
-    end_str = target_date.isoformat()
+    start_str = (enquiry_date - datetime.timedelta(days=1)).isoformat()
+    end_str = enquiry_date.isoformat()
     url = (
         f"https://wcc.sc.egov.usda.gov/reportGenerator/view_csv/customSingleStationReport/daily/"
         f"943:WA:SNTL%7Cid=%22%22%7Cname/{start_str},{end_str}/WTEQ::value,SNWD::value"
     )
+    enquiry_date_label = enquiry_date.strftime("%B %d, %Y")
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=12) as response:
@@ -287,7 +285,7 @@ def query_dungeness_snotel(target_date: datetime.date) -> tuple[float | None, fl
 
         latest_swe = None
         latest_depth = None
-        latest_date_str = target_date.strftime("%b %d, %Y")
+        matched_date_label = enquiry_date_label
 
         for line in lines:
             if not line or line.startswith("#") or line.startswith("Date"):
@@ -300,61 +298,60 @@ def query_dungeness_snotel(target_date: datetime.date) -> tuple[float | None, fl
                     depth_val = float(parts[2]) if len(parts) >= 3 and parts[2] else None
                     latest_swe = round(swe_val, 1)
                     latest_depth = round(depth_val, 1) if depth_val is not None else None
-                    latest_date_str = dt_row.strftime("%b %d, %Y")
+                    matched_date_label = dt_row.strftime("%B %d, %Y")
                 except ValueError:
                     continue
 
-        return latest_swe, latest_depth, latest_date_str
+        return latest_swe, latest_depth, matched_date_label
     except Exception:
-        return None, None, target_date.strftime("%b %d, %Y")
+        return None, None, enquiry_date_label
 
 
 @st.fragment(run_every=600)
 def render_dungeness_dashboard() -> None:
     now = datetime.datetime.now(PACIFIC_TZ)
-    current_date_str = now.strftime("%B %d, %Y")
+    enquiry_date = now.date()
+    enquiry_date_str = now.strftime("%B %d, %Y")
     month_day_str = now.strftime("%B %d")
 
     # 1. Historical medians for today's exact month & day
     bar1_val, bar2_val, record_years = get_usgs_historical_medians("12048000", now.month, now.day)
 
-    # 2. Fetch live USGS 12048000 and Ecology 18A050
+    # 2. Fetch live USGS 12048000 and same-day Ecology 18A050 strictly for today's enquiry date
     raw_usgs, usgs_dt = query_usgs_live_cfs("12048000")
-    raw_ecology, ecology_dt = query_ecology_latest_cfs("18A050")
+    raw_ecology, ecology_dt = query_ecology_today_cfs("18A050", enquiry_date=enquiry_date)
 
-    # Persist last known Ecology reading in session_state as a fail-safe
-    if raw_ecology is not None and ecology_dt is not None:
+    # Only retain session_state Ecology value if it matches today's exact enquiry_date
+    if "last_ecology_dt" in st.session_state:
+        saved_dt = st.session_state["last_ecology_dt"]
+        if not isinstance(saved_dt, datetime.datetime) or saved_dt.date() != enquiry_date:
+            st.session_state.pop("last_ecology_val", None)
+            st.session_state.pop("last_ecology_dt", None)
+
+    if raw_ecology is not None and ecology_dt is not None and ecology_dt.date() == enquiry_date:
         st.session_state["last_ecology_val"] = raw_ecology
         st.session_state["last_ecology_dt"] = ecology_dt
     elif "last_ecology_val" in st.session_state:
         raw_ecology = st.session_state["last_ecology_val"]
         ecology_dt = st.session_state.get("last_ecology_dt")
 
-    # Determine commensurate date across gauges
-    commensurate_date = ecology_dt.date() if ecology_dt is not None else (usgs_dt.date() if usgs_dt is not None else now.date())
-    commensurate_date_str = commensurate_date.strftime("%B %d, %Y")
-
-    # If Ecology date is earlier than today's live USGS reading, pull USGS flow for that exact same date
-    usgs_commensurate_val = raw_usgs
-    if raw_ecology is not None and ecology_dt is not None and usgs_dt is not None:
-        if ecology_dt.date() != usgs_dt.date():
-            matched_usgs = query_usgs_flow_for_date("12048000", ecology_dt.date())
-            if matched_usgs is not None:
-                usgs_commensurate_val = matched_usgs
-
     bar3_val = raw_usgs if raw_usgs is not None else 0.0
     bar3_label = f"{bar3_val:g} cfs" if raw_usgs is not None else "Offline"
-    usgs_time_str = usgs_dt.strftime("%b %d, %I:%M %p").replace(" 0", " ") if usgs_dt else current_date_str
+    usgs_time_str = usgs_dt.strftime("%b %d, %I:%M %p").replace(" 0", " ") if usgs_dt else enquiry_date_str
     usgs_sublabel = f"Gauge 12048000 Near Sequim ({usgs_time_str})"
 
     bar4_val = raw_ecology if raw_ecology is not None else 0.0
-    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else "Feed Unavailable"
-    ecology_time_str = ecology_dt.strftime("%b %d, %I:%M %p").replace(" 0", " ") if ecology_dt else current_date_str
+    bar4_label = f"{bar4_val:g} cfs" if raw_ecology is not None else f"No Same-Day Ecology Data ({month_day_str})"
+    ecology_time_str = (
+        ecology_dt.strftime("%b %d, %I:%M %p").replace(" 0", " ")
+        if ecology_dt is not None
+        else enquiry_date_str
+    )
     ecology_sublabel = f"Station 18A050 Schoolhouse Rd ({ecology_time_str})"
 
-    # 3. Compute Streamflow Difference between the two gauges on the commensurate date
-    if raw_ecology is not None and usgs_commensurate_val is not None:
-        diff_cfs = round(raw_ecology - usgs_commensurate_val, 1)
+    # 3. Compute Streamflow Difference between the two gauges anchored strictly to today's enquiry date
+    if raw_ecology is not None and raw_usgs is not None:
+        diff_cfs = round(raw_ecology - raw_usgs, 1)
         sign_prefix = "+" if diff_cfs > 0 else ""
         reach_note = (
             "Net reach loss (diversions/infiltration exceeding tributary inflow)"
@@ -365,22 +362,25 @@ def render_dungeness_dashboard() -> None:
         )
         diff_headline = f"{sign_prefix}{diff_cfs:g} cfs"
         diff_detail = (
-            f"Ecology Mouth ({raw_ecology:g} cfs) − USGS Sequim ({usgs_commensurate_val:g} cfs) "
-            f"for commensurate date {commensurate_date_str} • {reach_note}"
+            f"Ecology Mouth ({raw_ecology:g} cfs) − USGS Sequim ({raw_usgs:g} cfs) "
+            f"• Enquiry Date: {enquiry_date_str} • {reach_note}"
         )
     else:
-        diff_headline = "Awaiting Commensurate Gauge Pair"
-        diff_detail = f"Requires active readings from both USGS 12048000 and Ecology 18A050 ({commensurate_date_str})"
+        diff_headline = f"Awaiting Same-Day Ecology Reading ({enquiry_date_str})"
+        usgs_part = f"USGS Sequim: {raw_usgs:g} cfs" if raw_usgs is not None else "USGS Sequim: Offline"
+        diff_detail = (
+            f"{usgs_part} • Ecology 18A050 has not posted a {enquiry_date_str} discharge reading yet"
+        )
 
-    # 4. Fetch Dungeness SNOTEL (943:WA:SNTL) for the commensurate date
-    swe_in, depth_in, snotel_date_str = query_dungeness_snotel(commensurate_date)
+    # 4. Fetch Dungeness SNOTEL (943:WA:SNTL) anchored strictly to today's enquiry date
+    swe_in, depth_in, snotel_date_str = query_dungeness_snotel(enquiry_date)
     if swe_in is not None:
         snotel_headline = f"{swe_in:g} in SWE"
         depth_part = f" • Snow Depth: {depth_in:g} in" if depth_in is not None else ""
-        snotel_detail = f"Dungeness SNOTEL Station 943 (Elev. 4,010 ft) • Date: {snotel_date_str}{depth_part}"
+        snotel_detail = f"Dungeness SNOTEL Station 943 (Elev. 4,010 ft) • Enquiry Date: {enquiry_date_str} (Reported: {snotel_date_str}){depth_part}"
     else:
-        snotel_headline = "SNOTEL Reading Unavailable"
-        snotel_detail = f"Dungeness SNOTEL Station 943 (Elev. 4,010 ft) • Target Date: {commensurate_date_str}"
+        snotel_headline = f"SNOTEL Reading Pending ({enquiry_date_str})"
+        snotel_detail = f"Dungeness SNOTEL Station 943 (Elev. 4,010 ft) • Enquiry Date: {enquiry_date_str}"
 
     # 5. Bar 3 threshold colors & pulse animations
     blink_class = ""
@@ -456,7 +456,7 @@ def render_dungeness_dashboard() -> None:
         </style>
 
         <div class="app-frame">
-            <div class="app-header">Dungeness River Basin Operational Water Model</div>
+            <div class="app-header">Dungeness River Basin Operational Water Model — {enquiry_date_str}</div>
             <div class="bar-container">
                 <div class="bar-heading"><strong>Bar 1:</strong> Long-Term Historical Median<br><span style="color:#666666;">({years_note} for {month_day_str})</span></div>
                 <div class="track-slot"><div id="b1-fill" class="fill-segment"></div><div class="data-readout" style="color: #FFFFFF; text-shadow: 1px 1px 2px rgba(0,0,0,0.9);">{bar1_val:g} cfs</div></div>
@@ -479,7 +479,7 @@ def render_dungeness_dashboard() -> None:
                 <div class="diff-sub">{diff_detail}</div>
             </div>
             <div class="snotel-box">
-                <div class="snotel-title">Dungeness SNOTEL Snowpack (Commensurate Date)</div>
+                <div class="snotel-title">Dungeness SNOTEL Snowpack ({enquiry_date_str})</div>
                 <div class="snotel-value">{snotel_headline}</div>
                 <div class="snotel-sub">{snotel_detail}</div>
             </div>
@@ -490,6 +490,8 @@ def render_dungeness_dashboard() -> None:
 
     if st.button("Refresh Readings Now"):
         st.cache_data.clear()
+        st.session_state.pop("last_ecology_val", None)
+        st.session_state.pop("last_ecology_dt", None)
         st.rerun()
 
 
